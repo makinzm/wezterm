@@ -890,7 +890,12 @@ impl wezterm_term::DeviceControlHandler for LocalPaneDCSHandler {
                         let pane = pane.downcast_ref::<LocalPane>().unwrap();
                         pane.tmux_domain.lock().take();
                     }
-                    mux.domain_was_detached(tmux.domain_id);
+                    let domain_id = tmux.domain_id;
+                    promise::spawn::spawn_into_main_thread(async move {
+                        let mux = Mux::get();
+                        mux.domain_was_detached(domain_id);
+                    })
+                    .detach();
                 }
             }
             DeviceControlMode::Data(c) => {

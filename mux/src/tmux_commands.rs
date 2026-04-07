@@ -124,11 +124,14 @@ impl TmuxDomainState {
 
         let mux = Mux::get();
         for p in to_remove {
-            let pane_map = self.remote_panes.lock();
-            let Some(pane) = pane_map.get(&p) else {
-                continue;
-            };
-            let local_pane_id = pane.lock().local_pane_id;
+            let local_pane_id = {
+                let pane_map = self.remote_panes.lock();
+                let Some(pane) = pane_map.get(&p) else {
+                    continue;
+                };
+                let id = pane.lock().local_pane_id;
+                id
+            }; // remote_panes lock released here
             mux.remove_pane(local_pane_id);
             panes.remove(&p);
         }

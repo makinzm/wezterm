@@ -94,14 +94,17 @@ impl Child for TmuxChild {
 }
 
 #[derive(Clone, Debug)]
-struct TmuxChildKiller {}
+struct TmuxChildKiller {
+    active_lock: Arc<(Mutex<bool>, Condvar)>,
+}
 
 impl ChildKiller for TmuxChildKiller {
     fn kill(&mut self) -> std::io::Result<()> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "TmuxChildKiller: kill not implemented!",
-        ))
+        let (lock, condvar) = &*self.active_lock;
+        let mut released = lock.lock();
+        *released = true;
+        condvar.notify_all();
+        Ok(())
     }
 
     fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
@@ -111,14 +114,17 @@ impl ChildKiller for TmuxChildKiller {
 
 impl ChildKiller for TmuxChild {
     fn kill(&mut self) -> std::io::Result<()> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "TmuxPty: kill not implemented!",
-        ))
+        let (lock, condvar) = &*self.active_lock;
+        let mut released = lock.lock();
+        *released = true;
+        condvar.notify_all();
+        Ok(())
     }
 
     fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
-        Box::new(TmuxChildKiller {})
+        Box::new(TmuxChildKiller {
+            active_lock: self.active_lock.clone(),
+        })
     }
 }
 

@@ -128,6 +128,65 @@ impl ChildKiller for TmuxChild {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Regression test for tmux CC domain thread leak (fixes #6190, #7661).
+    ///
+    /// Each closed tmux pane must unblock the thread that is blocked in
+    /// `TmuxChild::wait()`.  Before the fix, `TmuxChildKiller::kill()` returned
+    /// a "not implemented" error and never signaled the condvar, leaking one
+    /// thread per pane indefinitely.
+    ///
+    /// This test spawns PANE_COUNT threads blocked in `wait()`, calls `kill()`
+    /// on each, and asserts that all threads exit within a short deadline.
+    #[test]
+    fn kill_unblocks_wait() {
+        const PANE_COUNT: usize = 50;
+        const DEADLINE: Duration = Duration::from_secs(5);
+
+        let mut handles = Vec::with_capacity(PANE_COUNT);
+        let mut killers: Vec<Box<dyn ChildKiller + Send + Sync>> =
+            Vec::with_capacity(PANE_COUNT);
+
+        for _ in 0..PANE_COUNT {
+            let active_lock = Arc::new((Mutex::new(false), Condvar::new()));
+            let mut child = TmuxChild {
+                active_lock: active_lock.clone(),
+            };
+            let killer = child.clone_killer();
+            killers.push(killer);
+            handles.push(std::thread::spawn(move || {
+                child.wait().expect("wait failed");
+            }));
+        }
+
+        for killer in &mut killers {
+            killer.kill().expect("kill() must signal the condvar");
+        }
+
+        let deadline = Instant::now() + DEADLINE;
+        for handle in handles {
+            loop {
+                if handle.is_finished() {
+                    handle.join().expect("thread panicked");
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "thread did not exit within {:?} — \
+                     TmuxChildKiller::kill() likely failed to signal the condvar \
+                     (thread leak regression for #6190 / #7661)",
+                    DEADLINE
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
 impl MasterPty for TmuxPty {
     fn resize(&self, size: portable_pty::PtySize) -> Result<(), anyhow::Error> {
         let mut cmd_queue = self.cmd_queue.lock();

@@ -94,14 +94,17 @@ impl Child for TmuxChild {
 }
 
 #[derive(Clone, Debug)]
-struct TmuxChildKiller {}
+struct TmuxChildKiller {
+    active_lock: Arc<(Mutex<bool>, Condvar)>,
+}
 
 impl ChildKiller for TmuxChildKiller {
     fn kill(&mut self) -> std::io::Result<()> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "TmuxChildKiller: kill not implemented!",
-        ))
+        let (lock, condvar) = &*self.active_lock;
+        let mut released = lock.lock();
+        *released = true;
+        condvar.notify_all();
+        Ok(())
     }
 
     fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
@@ -111,14 +114,76 @@ impl ChildKiller for TmuxChildKiller {
 
 impl ChildKiller for TmuxChild {
     fn kill(&mut self) -> std::io::Result<()> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "TmuxPty: kill not implemented!",
-        ))
+        let (lock, condvar) = &*self.active_lock;
+        let mut released = lock.lock();
+        *released = true;
+        condvar.notify_all();
+        Ok(())
     }
 
     fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
-        Box::new(TmuxChildKiller {})
+        Box::new(TmuxChildKiller {
+            active_lock: self.active_lock.clone(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Regression test for tmux CC domain thread leak (fixes #6190, #7661).
+    ///
+    /// Each closed tmux pane must unblock the thread that is blocked in
+    /// `TmuxChild::wait()`.  Before the fix, `TmuxChildKiller::kill()` returned
+    /// a "not implemented" error and never signaled the condvar, leaking one
+    /// thread per pane indefinitely.
+    ///
+    /// This test spawns PANE_COUNT threads blocked in `wait()`, calls `kill()`
+    /// on each, and asserts that all threads exit within a short deadline.
+    #[test]
+    fn kill_unblocks_wait() {
+        const PANE_COUNT: usize = 50;
+        const DEADLINE: Duration = Duration::from_secs(5);
+
+        let mut handles = Vec::with_capacity(PANE_COUNT);
+        let mut killers: Vec<Box<dyn ChildKiller + Send + Sync>> =
+            Vec::with_capacity(PANE_COUNT);
+
+        for _ in 0..PANE_COUNT {
+            let active_lock = Arc::new((Mutex::new(false), Condvar::new()));
+            let mut child = TmuxChild {
+                active_lock: active_lock.clone(),
+            };
+            let killer = child.clone_killer();
+            killers.push(killer);
+            handles.push(std::thread::spawn(move || {
+                child.wait().expect("wait failed");
+            }));
+        }
+
+        for killer in &mut killers {
+            killer.kill().expect("kill() must signal the condvar");
+        }
+
+        let deadline = Instant::now() + DEADLINE;
+        for handle in handles {
+            loop {
+                if handle.is_finished() {
+                    handle.join().expect("thread panicked");
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "thread did not exit within {:?} — \
+                     TmuxChildKiller::kill() likely failed to signal the condvar \
+                     (thread leak regression for #6190 / #7661)",
+                    DEADLINE
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
 }
 
